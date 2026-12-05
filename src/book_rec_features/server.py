@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from book_rec_features.catalog_version_shim import (
     IntervalOverlapError,
     StaleRevisionError,
+    ViewEffectiveWindowError,
 )
 from book_rec_features.cli import DEFAULT_CATALOG_PATH, ReaderFeaturePipeline
 from book_rec_features.feature_digest_cache import FeatureGraphCycleError
@@ -23,8 +24,8 @@ from book_rec_features.feature_digest_cache import FeatureGraphCycleError
 ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "description": "Service and SQLite WAL liveness probe"},
     {"method": "GET", "path": "/routes", "description": "List all available API endpoints"},
-    {"method": "GET", "path": "/api/catalog/views", "description": "M2: List registered views and active pointer"},
-    {"method": "POST", "path": "/api/catalog/migrate", "description": "M2+M6: Optimistic-lock view migration and cache eviction"},
+    {"method": "GET", "path": "/api/catalog/views", "description": "M2: List registered views, active pointer, and migration lineage"},
+    {"method": "POST", "path": "/api/catalog/migrate", "description": "M2+M6: Optimistic-lock view migration with lineage record and cache eviction"},
     {"method": "POST", "path": "/api/slices/assemble", "description": "M1: Mixed-length batch invariant slice assembly"},
     {"method": "POST", "path": "/api/encoder/fit", "description": "M3: Causal Out-of-Fold target encoding and Welford stats"},
     {"method": "POST", "path": "/api/fallback/evaluate", "description": "M4: Cold-title fallback and OOD anomaly rejection"},
@@ -101,11 +102,15 @@ class FeatureRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/catalog/views":
             active = pipeline.catalog_svc.get_active_view()
             views = [v.to_dict() for v in pipeline.catalog_svc.list_views()]
+            lineage = [
+                record.to_dict() for record in pipeline.catalog_svc.list_migration_lineage(limit=20)
+            ]
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "active_view": active.to_dict() if active else None,
                     "views": views,
+                    "migration_lineage": lineage,
                 },
             )
             return
@@ -245,6 +250,15 @@ class FeatureRequestHandler(BaseHTTPRequestHandler):
                     "error": str(exc),
                     "code": "INTERVAL_OVERLAP",
                     "conflicts": [c.to_dict() for c in exc.conflicts],
+                },
+            )
+        except ViewEffectiveWindowError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": str(exc),
+                    "code": exc.code,
+                    "window": exc.to_dict(),
                 },
             )
         except (FeatureGraphCycleError, KeyError, ValueError) as exc:

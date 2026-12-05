@@ -8,11 +8,13 @@ from book_rec_features.catalog_version_shim.contracts import (
     ActiveViewState,
     IntervalConflict,
     MigrationOutcome,
+    ViewMigrationLineage,
     ViewVersionSpec,
 )
 from book_rec_features.catalog_version_shim.version_migrator import (
     WalCatalogStore,
     detect_interval_conflicts,
+    evaluate_view_window,
     migrate_feature_payload,
 )
 from book_rec_features.core.reading_wal_db import ReadingWalDB
@@ -89,6 +91,78 @@ class CatalogVersionService:
     def resolve_for_timestamp(self, query_ts: str | float) -> ViewVersionSpec | None:
         """Resolve which view is active at query_ts under half-open [start, end) semantics."""
         return self._store.resolve_view_for_timestamp(query_ts)
+
+    def evaluate_window(
+        self,
+        view: ViewVersionSpec | dict[str, Any],
+        query_ts: str | float,
+        *,
+        raise_on_violation: bool = True,
+    ) -> dict[str, Any]:
+        """Check query_ts against a view's effective half-open window."""
+        typed = view if isinstance(view, ViewVersionSpec) else ViewVersionSpec.from_dict(view)
+        return evaluate_view_window(typed, query_ts, raise_on_violation=raise_on_violation)
+
+    def assert_request_window(self, view_id: str, request_ts: str | float) -> dict[str, Any]:
+        """Load a registered view and hard-verify the request timestamp sits in its window."""
+        spec = self._store.get_view(view_id)
+        if spec is None:
+            raise KeyError(f"Unknown target view_id: {view_id}")
+        return evaluate_view_window(spec, request_ts, raise_on_violation=True)
+
+    def build_request_binding(
+        self,
+        spec: ViewVersionSpec,
+        global_active: ActiveViewState | None,
+        encoder_digest: str = "",
+    ) -> ActiveViewState:
+        """Build a transient per-request view binding WITHOUT touching the global pointer.
+
+        The binding carries the selected view's immutable schema contract. Its
+        revision mirrors the committed pointer revision only when the request
+        selects the very view currently pointed at; for a coexisting non-active
+        view it carries the registered spec revision so callers never mistake a
+        read-time binding for an optimistic-lock migration revision.
+        """
+        if global_active is not None and global_active.active_view_id == spec.view_id:
+            revision_no = global_active.revision_no
+            committed_at_ts = global_active.committed_at_ts
+        else:
+            revision_no = spec.revision_no
+            committed_at_ts = 0.0
+        return ActiveViewState(
+            active_view_id=spec.view_id,
+            schema_version=spec.schema_version,
+            revision_no=revision_no,
+            schema_digest=spec.schema_digest,
+            encoder_digest=encoder_digest,
+            committed_at_ts=committed_at_ts,
+            feature_names=spec.feature_names,
+        )
+
+    def record_committed_migration(
+        self,
+        *,
+        before: ActiveViewState | None,
+        committed: ActiveViewState,
+        expected_revision: int,
+        encoder_digest: str,
+        evicted_cache_count: int,
+        remaining_cache_entries: int,
+    ) -> ViewMigrationLineage:
+        """Persist the blood-lineage record of a committed optimistic migration."""
+        return self._store.record_committed_migration(
+            before=before,
+            committed=committed,
+            expected_revision=expected_revision,
+            encoder_digest=encoder_digest,
+            evicted_cache_count=evicted_cache_count,
+            remaining_cache_entries=remaining_cache_entries,
+        )
+
+    def list_migration_lineage(self, limit: int = 50) -> list[ViewMigrationLineage]:
+        """List persisted view-migration lineage records, newest first."""
+        return self._store.list_migration_lineage(limit=limit)
 
     def migrate_payload(
         self,

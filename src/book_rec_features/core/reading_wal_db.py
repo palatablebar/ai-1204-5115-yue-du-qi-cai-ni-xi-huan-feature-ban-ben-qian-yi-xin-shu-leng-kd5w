@@ -143,6 +143,27 @@ class ReadingWalDB:
 
     CREATE INDEX IF NOT EXISTS idx_ledger_batch
         ON provenance_ledger (batch_id);
+
+    CREATE TABLE IF NOT EXISTS view_migration_lineage (
+        lineage_id TEXT PRIMARY KEY,
+        from_view_id TEXT NOT NULL DEFAULT '',
+        from_revision_no INTEGER NOT NULL DEFAULT 0,
+        to_view_id TEXT NOT NULL,
+        expected_revision INTEGER NOT NULL,
+        committed_revision_no INTEGER NOT NULL,
+        from_schema_digest TEXT NOT NULL DEFAULT '',
+        to_schema_digest TEXT NOT NULL DEFAULT '',
+        encoder_digest TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'COMMITTED',
+        reason_code TEXT NOT NULL DEFAULT '',
+        error_message TEXT NOT NULL DEFAULT '',
+        evicted_cache_count INTEGER NOT NULL DEFAULT 0,
+        remaining_cache_entries INTEGER NOT NULL DEFAULT 0,
+        created_at_ts REAL NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_migration_lineage_time
+        ON view_migration_lineage (created_at_ts DESC);
     """
 
     def __init__(self, db_path: str | Path) -> None:
@@ -203,6 +224,7 @@ class ReadingWalDB:
             "active_view_pointer",
             "feature_digest_entries",
             "provenance_ledger",
+            "view_migration_lineage",
         )
         counts: dict[str, int] = {}
         with self.readonly() as conn:

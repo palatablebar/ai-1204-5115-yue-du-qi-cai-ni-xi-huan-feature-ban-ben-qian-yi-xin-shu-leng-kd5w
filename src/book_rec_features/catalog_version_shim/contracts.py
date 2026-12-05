@@ -28,6 +28,41 @@ class StaleRevisionError(RuntimeError):
         self.current_revision = current_revision
 
 
+class ViewEffectiveWindowError(ValueError):
+    """Raised when a pack/query request timestamp is outside a view's half-open effective window."""
+
+    reason_code = "VIEW_OUTSIDE_EFFECTIVE_WINDOW"
+
+    def __init__(
+        self,
+        view_id: str,
+        request_ts: str | float,
+        effective_from: str,
+        effective_to: str,
+        request_epoch_ts: float | None = None,
+    ) -> None:
+        super().__init__(
+            f"View {view_id} is not effective at request_ts={request_ts}: "
+            f"request time must fall in the half-open window [{effective_from}, {effective_to})"
+        )
+        self.view_id = view_id
+        self.request_ts = request_ts
+        self.effective_from = effective_from
+        self.effective_to = effective_to
+        self.request_epoch_ts = request_epoch_ts
+        self.code = self.reason_code
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.reason_code,
+            "view_id": self.view_id,
+            "request_ts": self.request_ts,
+            "request_epoch_ts": self.request_epoch_ts,
+            "effective_from": self.effective_from,
+            "effective_to": self.effective_to,
+        }
+
+
 @dataclass(frozen=True)
 class IntervalConflict:
     """Describes an overlapping half-open effective time interval between two views."""
@@ -160,4 +195,49 @@ class MigrationOutcome:
             "defaulted_fields": list(self.defaulted_fields),
             "dropped_fields": list(self.dropped_fields),
             "warnings": list(self.warnings),
+        }
+
+
+@dataclass(frozen=True)
+class ViewMigrationLineage:
+    """Immutable blood-lineage record for one committed active-view migration.
+
+    A row is written only after the optimistic-lock pointer commit succeeds and
+    the aligned cache eviction finishes, so a failed migration never produces a
+    lineage transition and never disturbs the previous active version.
+    """
+
+    lineage_id: str
+    from_view_id: str
+    from_revision_no: int
+    to_view_id: str
+    expected_revision: int
+    committed_revision_no: int
+    from_schema_digest: str
+    to_schema_digest: str
+    encoder_digest: str
+    status: str
+    reason_code: str
+    error_message: str
+    evicted_cache_count: int
+    remaining_cache_entries: int
+    created_at_ts: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lineage_id": self.lineage_id,
+            "from_view_id": self.from_view_id,
+            "from_revision_no": self.from_revision_no,
+            "to_view_id": self.to_view_id,
+            "expected_revision": self.expected_revision,
+            "committed_revision_no": self.committed_revision_no,
+            "from_schema_digest": self.from_schema_digest,
+            "to_schema_digest": self.to_schema_digest,
+            "encoder_digest": self.encoder_digest,
+            "status": self.status,
+            "reason_code": self.reason_code,
+            "error_message": self.error_message,
+            "evicted_cache_count": self.evicted_cache_count,
+            "remaining_cache_entries": self.remaining_cache_entries,
+            "created_at_ts": self.created_at_ts,
         }

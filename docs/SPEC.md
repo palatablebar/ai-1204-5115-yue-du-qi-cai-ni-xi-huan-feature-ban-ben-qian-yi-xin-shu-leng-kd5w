@@ -30,6 +30,14 @@ M2 catalog_version_shim (SQLite WAL 生效视图 + schema_digest)
 - `feature_view_versions` 表与 `active_view_pointer` 单例表均维护整型单调递增 `revision_no`。
 - 切换生效视图或修改视图规格时，调用方必须提交 `expected_revision`；SQL 语句通过 `WHERE ... AND revision_no = ?` 校验。若影响行数不为 1，立即回滚事务并抛出 `StaleRevisionError`（HTTP 映射为 `409 Conflict`）。
 
+### 打包时窗栅栏与请求级视图绑定（双版共存）
+
+- **全局活跃指针只有一个写入入口**：`active_view_pointer` 仅由迁移入口 `CatalogVersionService.activate_view`（CLI `migrate-view` / `POST /api/catalog/migrate`）在乐观锁保护下提交。特征打包（CLI `pack-features --view`、`POST /api/features/pack` 的 `active_view_id`）收到指定视图时，只构建**请求级临时绑定** `ActiveViewState`（携带该视图的 `schema_digest` 与本次拟合的 `encoder_digest`），绝不 `UPDATE` 全局指针，也不回写编码器摘要。
+- **时窗硬核验**：打包解析出所选视图后，必须核验请求时点 `request_ts` 落在该视图半开生效区间 `[effective_from, effective_to)` 内（起点含、终点不含，与区间解析一致）。越界即抛出 `ViewEffectiveWindowError`（原因码 `VIEW_OUTSIDE_EFFECTIVE_WINDOW`）：HTTP 映射 `409 Conflict` 并返回 `view_id/request_ts/effective_from/effective_to`，CLI 输出结构化错误到 stderr 并以退出码 `2` 结束；拒绝发生在任何特征计算、缓存写入与台账落盘之前。
+- **缓存按视图血缘隔离**：缓存键为「视图 + Schema 摘要 + 编码器摘要 + 策略摘要 + 上游分片摘要」复合键；`lookup` 的同读者/同书陈旧清扫与打包时的 `reconcile_request_view` 都以 `view_id` 精确限定，只淘汰**同一视图血缘内**的漂移条目，绝不删除其他共存视图（如灰度中的 v2/v3 或历史重放的 v1）缓存。
+- **迁移才触发全站切换失效**：仅当迁移入口成功提交新全局指针后，才调用 `synchronize_with_view` 淘汰与新活跃视图/Schema/编码器不一致的全部缓存；乐观锁失败时提交事务回滚，不执行任何淘汰，旧版指针与旧版特征缓存完整保留。
+- **迁移血缘台账**：每次成功迁移在同一 SQLite WAL 库的 `view_migration_lineage` 表落盘一条血缘记录（`lineage_id`、`from_view_id/from_revision_no`、`to_view_id`、`expected_revision`、`committed_revision_no`、双方 `schema_digest`、`encoder_digest`、淘汰/剩余缓存数、`created_at_ts`，状态 `COMMITTED`），并随 `migrate-view` 输出与 `GET /api/catalog/views` 的 `migration_lineage` 字段返回；失败的陈旧提交不写血缘、不产生迁移跃迁。
+
 ## 3. 核心数学公式与数值容限
 
 ### 3.1 指数衰减分片聚合与批不变性（M1）
@@ -74,6 +82,7 @@ $$E = \ln\left(1 + 4 r_{\text{dur}}^2\right) + \ln\left(1 + 4 r_{\text{speed}}^2
 | M1 | `EMPTY_SHELF` / `ZERO_POSITIVE_READS` | 空书架或零正样本阅读记录，输出零安全有限特征并标记空桶 |
 | M2 | `EFFECTIVE_INTERVAL_OVERLAP` | 半开生效时间区间重叠，拒绝注册并返回冲突区间 |
 | M2 | `STALE_REVISION` | 提交版本号落后于 SQLite WAL 当前版本，拒绝覆盖 |
+| M2 | `VIEW_OUTSIDE_EFFECTIVE_WINDOW` | 打包请求时点不在所选视图 `[effective_from, effective_to)` 内，拒绝打包（HTTP 409 / CLI 退出码 2） |
 | M4 | `OOD_DURATION_NEGATIVE` / `OOD_DURATION_SPIKE` | 负时长或超长挂机时长，触发拒识并封顶概率 |
 | M4 | `OOD_SPEED_IMPOSSIBLE` / `OOD_ENERGY_EXCEEDED` | 翻页速率异常或综合 OOD 能量超限，触发拒识 |
 | M5 | `STALE_SHORT_SHARD` / `STALE_LONG_SHARD` | 短/长期分片滞后超出 SLA 栅栏，乘以降级权重 |
@@ -87,3 +96,5 @@ $$E = \ln\left(1 + 4 r_{\text{dur}}^2\right) + \ln\left(1 + 4 r_{\text{speed}}^2
 2. **冷启处置守恒**：`total_packages == warm_served + cold_fallback + ood_rejected`。
 3. **维度与有限性不变量**：所有特征包向量长度等于当前生效视图特征列数，且不存在 `NaN`/`Inf`。
 4. **原子导出不变量**：JSON 审计报告通过同目录临时文件 + `fsync` + `os.replace` 写入，不遗留半写文件或 `.tmp` 残片。
+5. **指针稳定与多版共存不变量**：单次指定视图打包前后，`active_view_pointer` 的 `active_view_id/revision_no` 必须逐字节不变；`feature_digest_entries` 中其他 `view_id` 的行不得被该次打包删除；各视图缓存命中分桶守恒仍满足第 1 条。
+6. **迁移血缘与失败保留不变量**：每次成功的乐观锁迁移恰有一条 `view_migration_lineage`（`COMMITTED`，`committed_revision_no = expected_revision + 1`）；陈旧/未知目标提交后指针行与既有缓存行数保持不变，且不新增血缘记录。

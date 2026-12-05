@@ -95,16 +95,50 @@ class TestFeatureDigestCache(unittest.TestCase):
         self.assertFalse(hit.recompute_required)
         self.assertIsNotNone(hit.payload)
 
-    def test_view_version_change_evicts_and_forces_recompute(self) -> None:
-        """Switching view version rejects old cache entry as EVICTED_VERSION_DRIFT."""
+    def test_cross_view_lookup_keeps_other_views_cache(self) -> None:
+        """A specified-view lookup never sweeps entries belonging to another coexisting view."""
         k_v2 = FeatureCacheKeySpec("rd_1", "bk_1", "fv_v2", "sch_v2", "enc_1", "pol_1", "up_1")
         self.svc.store(k_v2, {"raw_features": {"v": 2}}, now_ts=1000.0)
 
         k_v3 = FeatureCacheKeySpec("rd_1", "bk_1", "fv_v3", "sch_v3", "enc_1", "pol_1", "up_1")
         res = self.svc.lookup(k_v3, now_ts=1010.0)
+        # v3 has no own lineage entry yet -> cold miss; the v2 row must survive.
+        self.assertEqual(res.disposition, CacheDisposition.MISS_COLD)
+        self.assertTrue(res.recompute_required)
+        self.assertIsNone(res.payload)
+
+        v2_hit = self.svc.lookup(k_v2, now_ts=1011.0)
+        self.assertEqual(v2_hit.disposition, CacheDisposition.HIT)
+        self.assertEqual(v2_hit.payload, {"raw_features": {"v": 2}})
+        self.assertEqual(self.svc.count_entries_by_view(), {"fv_v2": 1})
+
+    def test_same_view_schema_drift_evicts_and_forces_recompute(self) -> None:
+        """Schema digest drift WITHIN one view lineage returns EVICTED_VERSION_DRIFT."""
+        k_old = FeatureCacheKeySpec("rd_1", "bk_1", "fv_v2", "sch_v2", "enc_1", "pol_1", "up_1")
+        self.svc.store(k_old, {"raw_features": {"v": 2}}, now_ts=1000.0)
+
+        k_new = FeatureCacheKeySpec("rd_1", "bk_1", "fv_v2", "sch_v2_rev2", "enc_1", "pol_1", "up_1")
+        res = self.svc.lookup(k_new, now_ts=1010.0)
         self.assertEqual(res.disposition, CacheDisposition.EVICTED_VERSION_DRIFT)
         self.assertTrue(res.recompute_required)
         self.assertIsNone(res.payload)
+        self.assertEqual(self.svc.count_entries_by_view(), {})
+
+    def test_view_scoped_reconcile_never_touches_other_views(self) -> None:
+        """reconcile_request_view purges only drifted rows of the selected view."""
+        k_v2_ok = FeatureCacheKeySpec("rd_1", "bk_1", "fv_v2", "sch_v2", "enc_v2", "pol", "up")
+        k_v2_stale = FeatureCacheKeySpec("rd_2", "bk_1", "fv_v2", "sch_old", "enc_v2", "pol", "up")
+        k_v3 = FeatureCacheKeySpec("rd_3", "bk_1", "fv_v3", "sch_v3", "enc_v3", "pol", "up")
+        self.svc.store(k_v2_ok, {"i": 1}, now_ts=1000.0)
+        self.svc.store(k_v2_stale, {"i": 2}, now_ts=1000.0)
+        self.svc.store(k_v3, {"i": 3}, now_ts=1000.0)
+
+        report = self.svc.reconcile_request_view(
+            _make_view("fv_v2", "sch_v2", "enc_v2"), encoder_digest="enc_v2"
+        )
+        self.assertEqual(report.evicted_count, 1)
+        self.assertEqual(report.remaining_entries, 2)
+        self.assertEqual(self.svc.count_entries_by_view(), {"fv_v2": 1, "fv_v3": 1})
 
     def test_encoder_config_change_evicts_stale_cache(self) -> None:
         """Changing encoder hyperparameter digest triggers EVICTED_CONFIG_DRIFT."""

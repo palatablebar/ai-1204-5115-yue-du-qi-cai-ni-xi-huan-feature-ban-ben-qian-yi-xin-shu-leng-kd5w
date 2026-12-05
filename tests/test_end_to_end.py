@@ -81,9 +81,11 @@ class TestEndToEndPipeline(unittest.TestCase):
         with self.assertRaises(StaleRevisionError):
             pipe.migrate_active_view("fv_reader_rank_v1", expected_revision=rev_now)
 
-        # Run 3 on v3 -> recomputed with 14-dim schema & provenance linked to v3
+        # Run 3 on v3 -> recomputed with 14-dim schema & provenance linked to v3.
+        # The request timestamp must fall inside v3's half-open window [2026-07-01, 2026-12-31).
         r3_payload = dict(self.normal_data)
         r3_payload["active_view_id"] = "fv_reader_rank_v3"
+        r3_payload["request_ts"] = "2026-08-01T12:00:00Z"
         r3 = pipe.pack_features(r3_payload, batch_id="run_v3", report_path=report_v3)
         self.assertEqual(r3["active_view"]["active_view_id"], "fv_reader_rank_v3")
         self.assertEqual(len(r3["packages"][0]["feature_vector"]), 14)

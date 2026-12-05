@@ -110,18 +110,23 @@ class FeatureDigestCacheEngine:
                     stale_reason="cache_entry_ttl_expired",
                 )
 
-            # Check if an entry exists for the same (reader_id, book_id) under a stale version/config
+            # Same (reader_id, book_id) rows under the SAME view lineage are stale
+            # versions of this request's composite key (schema/encoder/policy/upstream
+            # drift). Entries belonging to OTHER view_ids are coexisting recommendation
+            # versions (dual-view gray release / historical re-scoring) and must never
+            # be swept by a single specified-view lookup.
             stale_rows = conn.execute(
                 """
                 SELECT cache_key, view_id, schema_digest, encoder_digest, policy_digest, upstream_digest
                 FROM feature_digest_entries
-                WHERE reader_id = ? AND book_id = ?;
+                WHERE reader_id = ? AND book_id = ? AND view_id = ?;
                 """,
-                (key_spec.reader_id, key_spec.book_id),
+                (key_spec.reader_id, key_spec.book_id, key_spec.view_id),
             ).fetchall()
             if stale_rows:
                 version_drifted = any(
-                    str(r["view_id"]) != key_spec.view_id or str(r["schema_digest"]) != key_spec.schema_digest
+                    str(r["view_id"]) != key_spec.view_id
+                    or str(r["schema_digest"]) != key_spec.schema_digest
                     for r in stale_rows
                 )
                 for r in stale_rows:
@@ -232,3 +237,55 @@ class FeatureDigestCacheEngine:
             active_encoder_digest=active_encoder_digest,
             remaining_entries=remaining,
         )
+
+    def evict_for_view_scope(
+        self,
+        view_id: str,
+        schema_digest: str,
+        encoder_digest: str = "",
+    ) -> EvictionReport:
+        """Evict drifted entries confined to ONE view lineage.
+
+        Used by request-scoped feature packing (an explicit ``--view`` / payload
+        view). Unlike :meth:`evict_for_active_state` this never deletes rows of
+        other coexisting views: the SQL predicate pins ``view_id`` exactly.
+        """
+        with self.db.transaction() as conn:
+            stale = conn.execute(
+                """
+                SELECT cache_key FROM feature_digest_entries
+                WHERE view_id = ?
+                  AND (schema_digest != ? OR (? != '' AND encoder_digest != ?));
+                """,
+                (view_id, schema_digest, encoder_digest, encoder_digest),
+            ).fetchall()
+            stale_keys = [str(row["cache_key"]) for row in stale]
+            for key in stale_keys:
+                self._memory.pop(key, None)
+            if stale_keys:
+                conn.execute(
+                    """
+                    DELETE FROM feature_digest_entries
+                    WHERE view_id = ?
+                      AND (schema_digest != ? OR (? != '' AND encoder_digest != ?));
+                    """,
+                    (view_id, schema_digest, encoder_digest, encoder_digest),
+                )
+            rem = conn.execute("SELECT COUNT(*) AS cnt FROM feature_digest_entries;").fetchone()
+            remaining = int(rem["cnt"]) if rem is not None else 0
+
+        return EvictionReport(
+            evicted_count=len(stale_keys),
+            active_view_id=view_id,
+            active_schema_digest=schema_digest,
+            active_encoder_digest=encoder_digest,
+            remaining_entries=remaining,
+        )
+
+    def count_entries_by_view(self) -> dict[str, int]:
+        """Return persisted cache entry counts grouped by view_id (coexistence observability)."""
+        with self.db.readonly() as conn:
+            rows = conn.execute(
+                "SELECT view_id, COUNT(*) AS cnt FROM feature_digest_entries GROUP BY view_id;"
+            ).fetchall()
+        return {str(row["view_id"]): int(row["cnt"]) for row in rows}

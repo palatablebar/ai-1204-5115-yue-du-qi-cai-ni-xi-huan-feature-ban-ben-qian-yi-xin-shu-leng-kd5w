@@ -13,9 +13,47 @@ from book_rec_features.catalog_version_shim.contracts import (
     IntervalOverlapError,
     MigrationOutcome,
     StaleRevisionError,
+    ViewEffectiveWindowError,
+    ViewMigrationLineage,
     ViewVersionSpec,
 )
-from book_rec_features.core.reading_wal_db import ReadingWalDB, parse_utc_timestamp
+from book_rec_features.core.reading_wal_db import ReadingWalDB, canonical_digest, parse_utc_timestamp
+
+
+def evaluate_view_window(
+    spec: ViewVersionSpec,
+    query_ts: str | float,
+    *,
+    raise_on_violation: bool = True,
+) -> dict[str, Any]:
+    """Evaluate whether query_ts falls inside the view half-open window [from, to).
+
+    Boundary semantics match interval resolution: ``effective_from`` is inclusive
+    and ``effective_to`` is exclusive, so adjacent views hand over exactly at the
+    boundary without ambiguity.
+    """
+    request_epoch = parse_utc_timestamp(query_ts)
+    within = spec.effective_from_ts <= request_epoch < spec.effective_to_ts
+    report: dict[str, Any] = {
+        "view_id": spec.view_id,
+        "request_ts": str(query_ts),
+        "request_epoch_ts": request_epoch,
+        "effective_from": spec.effective_from,
+        "effective_to": spec.effective_to,
+        "effective_from_ts": spec.effective_from_ts,
+        "effective_to_ts": spec.effective_to_ts,
+        "within_window": within,
+        "reason_code": "" if within else ViewEffectiveWindowError.reason_code,
+    }
+    if not within and raise_on_violation:
+        raise ViewEffectiveWindowError(
+            view_id=spec.view_id,
+            request_ts=query_ts,
+            effective_from=spec.effective_from,
+            effective_to=spec.effective_to,
+            request_epoch_ts=request_epoch,
+        )
+    return report
 
 
 def detect_interval_conflicts(
@@ -295,6 +333,119 @@ class WalCatalogStore:
             committed_at_ts=now,
             feature_names=feature_names,
         )
+
+    def record_committed_migration(
+        self,
+        *,
+        before: ActiveViewState | None,
+        committed: ActiveViewState,
+        expected_revision: int,
+        encoder_digest: str,
+        evicted_cache_count: int,
+        remaining_cache_entries: int,
+        now_ts: float | None = None,
+    ) -> ViewMigrationLineage:
+        """Build and persist the blood-lineage row of a successful optimistic migration."""
+        now = float(now_ts) if now_ts is not None else time.time()
+        from_view_id = before.active_view_id if before is not None else ""
+        from_revision = before.revision_no if before is not None else 0
+        from_schema = before.schema_digest if before is not None else ""
+        lineage_id = canonical_digest(
+            {
+                "to_view_id": committed.active_view_id,
+                "committed_revision_no": committed.revision_no,
+                "expected_revision": expected_revision,
+                "committed_at_ts": committed.committed_at_ts,
+                "now_ts": now,
+            },
+            length=28,
+        )
+        lineage = ViewMigrationLineage(
+            lineage_id=lineage_id,
+            from_view_id=from_view_id,
+            from_revision_no=from_revision,
+            to_view_id=committed.active_view_id,
+            expected_revision=int(expected_revision),
+            committed_revision_no=committed.revision_no,
+            from_schema_digest=from_schema,
+            to_schema_digest=committed.schema_digest,
+            encoder_digest=str(encoder_digest or committed.encoder_digest or ""),
+            status="COMMITTED",
+            reason_code="",
+            error_message="",
+            evicted_cache_count=int(evicted_cache_count),
+            remaining_cache_entries=int(remaining_cache_entries),
+            created_at_ts=now,
+        )
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO view_migration_lineage (
+                    lineage_id, from_view_id, from_revision_no, to_view_id,
+                    expected_revision, committed_revision_no, from_schema_digest,
+                    to_schema_digest, encoder_digest, status, reason_code,
+                    error_message, evicted_cache_count, remaining_cache_entries, created_at_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(lineage_id) DO UPDATE SET
+                    evicted_cache_count = excluded.evicted_cache_count,
+                    remaining_cache_entries = excluded.remaining_cache_entries;
+                """,
+                (
+                    lineage.lineage_id,
+                    lineage.from_view_id,
+                    lineage.from_revision_no,
+                    lineage.to_view_id,
+                    lineage.expected_revision,
+                    lineage.committed_revision_no,
+                    lineage.from_schema_digest,
+                    lineage.to_schema_digest,
+                    lineage.encoder_digest,
+                    lineage.status,
+                    lineage.reason_code,
+                    lineage.error_message,
+                    lineage.evicted_cache_count,
+                    lineage.remaining_cache_entries,
+                    lineage.created_at_ts,
+                ),
+            )
+        return lineage
+
+    def list_migration_lineage(self, limit: int = 50) -> list[ViewMigrationLineage]:
+        """Return persisted migration blood-lineage records, newest first."""
+        safe_limit = max(1, min(int(limit), 500))
+        with self.db.readonly() as conn:
+            rows = conn.execute(
+                """
+                SELECT lineage_id, from_view_id, from_revision_no, to_view_id,
+                       expected_revision, committed_revision_no, from_schema_digest,
+                       to_schema_digest, encoder_digest, status, reason_code,
+                       error_message, evicted_cache_count, remaining_cache_entries, created_at_ts
+                FROM view_migration_lineage
+                ORDER BY created_at_ts DESC, rowid DESC
+                LIMIT ?;
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [
+            ViewMigrationLineage(
+                lineage_id=str(row["lineage_id"]),
+                from_view_id=str(row["from_view_id"]),
+                from_revision_no=int(row["from_revision_no"]),
+                to_view_id=str(row["to_view_id"]),
+                expected_revision=int(row["expected_revision"]),
+                committed_revision_no=int(row["committed_revision_no"]),
+                from_schema_digest=str(row["from_schema_digest"]),
+                to_schema_digest=str(row["to_schema_digest"]),
+                encoder_digest=str(row["encoder_digest"]),
+                status=str(row["status"]),
+                reason_code=str(row["reason_code"]),
+                error_message=str(row["error_message"]),
+                evicted_cache_count=int(row["evicted_cache_count"]),
+                remaining_cache_entries=int(row["remaining_cache_entries"]),
+                created_at_ts=float(row["created_at_ts"]),
+            )
+            for row in rows
+        ]
 
 
 def migrate_feature_payload(

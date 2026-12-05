@@ -9,7 +9,11 @@ import sys
 import tempfile
 from typing import Any
 
-from book_rec_features.catalog_version_shim import CatalogVersionService
+from book_rec_features.catalog_version_shim import (
+    CatalogVersionService,
+    StaleRevisionError,
+    ViewEffectiveWindowError,
+)
 from book_rec_features.cold_title_fallback import (
     ColdFallbackConfig,
     ColdTitleFallbackService,
@@ -106,17 +110,96 @@ class ReaderFeaturePipeline:
         expected_revision: int,
         encoder_digest: str = "",
     ) -> dict[str, Any]:
-        """Commit a new active view under optimistic lock and evict stale cached features."""
+        """Switch the GLOBAL active view through the optimistic-lock entry and record lineage.
+
+        Ordering guarantees failure retention:
+
+        1. ``catalog_svc.activate_view`` is the only entry that moves the singleton
+           pointer and it commits under ``WHERE revision_no = expected_revision``.
+           A stale/unknown target raises before any cache or lineage write, so the
+           previous active view pointer and its feature cache stay intact.
+        2. Only after the commit succeeds does the global cutover eviction run,
+           purging cache entries not aligned to the newly committed view.
+        3. A durable ``view_migration_lineage`` row records from/to revisions,
+           digests and eviction counts for blood-lineage auditing.
+        """
+        before = self.catalog_svc.get_active_view()
         active = self.catalog_svc.activate_view(
             view_id=target_view_id,
             expected_revision=expected_revision,
             encoder_digest=encoder_digest,
         )
         eviction = self.cache_svc.synchronize_with_view(active, encoder_digest=encoder_digest)
+        lineage = self.catalog_svc.record_committed_migration(
+            before=before,
+            committed=active,
+            expected_revision=expected_revision,
+            encoder_digest=encoder_digest or active.encoder_digest,
+            evicted_cache_count=eviction.evicted_count,
+            remaining_cache_entries=eviction.remaining_entries,
+        )
         return {
             "active_view": active.to_dict(),
             "cache_eviction": eviction.to_dict(),
+            "lineage": lineage.to_dict(),
         }
+
+    def _resolve_pack_binding(
+        self,
+        payload: dict[str, Any],
+        target_view_id: str | None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Resolve the per-request feature-view binding for one pack call.
+
+        A view explicitly selected by the caller (``--view`` / request body
+        ``active_view_id``) is bound REQUEST-LOCALLY: the singleton global active
+        pointer is never rewritten and no global cache purge is triggered. The
+        request timestamp is hard-verified against the selected view's half-open
+        effective window. When no view is selected the committed global pointer
+        is used (initializing it once to the policy default if absent).
+        """
+        request_ts = str(payload.get("request_ts", "2026-04-20T12:00:00Z"))
+        requested_view_id = target_view_id or payload.get("active_view_id")
+        global_active = self.catalog_svc.get_active_view()
+
+        if requested_view_id:
+            requested_id = str(requested_view_id)
+            spec = self.catalog_svc.get_view(requested_id)
+            if spec is None:
+                raise KeyError(f"Unknown target view_id: {requested_id}")
+            # Hard window fence: raises ViewEffectiveWindowError outside [from, to).
+            window_report = self.catalog_svc.evaluate_window(spec, request_ts)
+            binding = self.catalog_svc.build_request_binding(spec, global_active)
+            scope = "explicit_view"
+            pointer_matches = bool(
+                global_active is not None and global_active.active_view_id == requested_id
+            )
+        else:
+            if global_active is None:
+                default_view_id = str(
+                    self.policy.get("active_view_default", "fv_reader_rank_v2")
+                )
+                global_active = self.catalog_svc.ensure_active_view(default_view_id)
+            spec = self.catalog_svc.get_view(global_active.active_view_id)
+            if spec is None:
+                raise KeyError(
+                    f"Committed active view is not registered: {global_active.active_view_id}"
+                )
+            window_report = self.catalog_svc.evaluate_window(spec, request_ts)
+            binding = global_active
+            scope = "active_pointer"
+            pointer_matches = True
+
+        binding_report = {
+            "scope": scope,
+            "requested_view_id": str(requested_view_id) if requested_view_id else None,
+            "request_ts": request_ts,
+            "window": window_report,
+            "pointer_matches_requested_view": pointer_matches,
+            "global_pointer_preserved": True,
+            "global_active_view": global_active.to_dict() if global_active is not None else None,
+        }
+        return binding, binding_report
 
     def pack_features(
         self,
@@ -125,39 +208,41 @@ class ReaderFeaturePipeline:
         target_view_id: str | None = None,
         report_path: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Execute full feature derivation DAG and persist provenance ledger rows."""
+        """Execute full feature derivation DAG and persist provenance ledger rows.
+
+        The packing view is a per-request binding: an explicit ``target_view_id``
+        never mutates the global active pointer and cache reconciliation is
+        scoped to that one view lineage, so multiple recommendation versions can
+        coexist in the digest cache. The request timestamp must lie inside the
+        selected view's effective window.
+        """
         dag_order = self.cache_svc.verify_feature_dag(FEATURE_PIPELINE_DAG)
         request_ts = str(payload.get("request_ts", "2026-04-20T12:00:00Z"))
-        requested_view = target_view_id or payload.get("active_view_id")
 
-        active = self.catalog_svc.get_active_view()
-        if active is None:
-            fallback_view = str(
-                requested_view or self.policy.get("active_view_default", "fv_reader_rank_v2")
-            )
-            active = self.catalog_svc.ensure_active_view(fallback_view)
-        elif requested_view and active.active_view_id != requested_view:
-            active = self.catalog_svc.activate_view(
-                view_id=str(requested_view),
-                expected_revision=active.revision_no,
-            )
+        # Resolve the request-scoped view contract and enforce the effective window.
+        pack_view, view_binding = self._resolve_pack_binding(payload, target_view_id)
+        selected_spec = self.catalog_svc.get_view(pack_view.active_view_id)
+        assert selected_spec is not None  # guaranteed by _resolve_pack_binding
 
-        # M3: Causal leak-free OOF target encoding + Welford scaling bound to active view
+        # M3: Causal leak-free OOF target encoding + Welford scaling bound to the
+        # REQUEST binding. The fitted encoder digest is attached to the local
+        # binding only; it is never written back to the global pointer here.
         _, fit_summary = self.encoder_svc.fit_for_view(
             raw_interactions=payload.get("training_interactions", []),
-            active_view=active,
+            active_view=pack_view,
             cutoff_ts=request_ts,
         )
-        if active.encoder_digest != fit_summary.encoder_digest:
-            active = self.catalog_svc.activate_view(
-                view_id=active.active_view_id,
-                expected_revision=active.revision_no,
-                encoder_digest=fit_summary.encoder_digest,
-            )
+        pack_view = self.catalog_svc.build_request_binding(
+            selected_spec,
+            self.catalog_svc.get_active_view(),
+            encoder_digest=fit_summary.encoder_digest,
+        )
 
-        # M6: Synchronize digest cache with committed active view + encoder digest
-        eviction_report = self.cache_svc.synchronize_with_view(
-            active, encoder_digest=fit_summary.encoder_digest
+        # M6: Reconcile cache within the selected view lineage only. Entries of
+        # other coexisting views (and the untouched global pointer's version) are
+        # never purged by a single specified-view pack.
+        eviction_report = self.cache_svc.reconcile_request_view(
+            pack_view, encoder_digest=fit_summary.encoder_digest
         )
 
         # M4: Calibrate temperature and load historical priors
@@ -174,11 +259,11 @@ class ReaderFeaturePipeline:
         slice_report = self.slice_svc.assemble_batch(shelves, request_ts)
         invariance_check = self.slice_svc.verify_batch_invariance(shelves, request_ts)
 
-        # M5: Evaluate stale shard fences
-        freshness_by_reader = self.fence_svc.inspect_batch(shelves, request_ts, active)
+        # M5: Evaluate stale shard fences against the request-bound view
+        freshness_by_reader = self.fence_svc.inspect_batch(shelves, request_ts, pack_view)
         freshness_summary = self.fence_svc.summarize_batch(freshness_by_reader)
 
-        resolved_batch_id = batch_id or f"batch_{canonical_digest({'ts': request_ts, 'view': active.active_view_id, 'rev': active.revision_no}, 12)}"
+        resolved_batch_id = batch_id or f"batch_{canonical_digest({'ts': request_ts, 'view': pack_view.active_view_id, 'rev': pack_view.revision_no}, 12)}"
         packages: list[RankingFeaturePackage] = []
 
         for cand in payload.get("candidates", []):
@@ -199,11 +284,11 @@ class ReaderFeaturePipeline:
             freshness = freshness_by_reader.get(reader_id)
             if freshness is None:
                 empty_shelf = self.slice_svc.parse_slices([{"reader_id": reader_id}])[0]
-                freshness = self.fence_svc.inspect_reader(empty_shelf, request_ts, active)
+                freshness = self.fence_svc.inspect_reader(empty_shelf, request_ts, pack_view)
 
             reader_has_history = reader_feat.shelf_status == ShelfStatus.ACTIVE_HISTORY
             fallback_decision = self.fallback_svc.evaluate_candidate(
-                cand, active_view=active, reader_has_history=reader_has_history
+                cand, active_view=pack_view, reader_has_history=reader_has_history
             )
 
             upstream_digest = canonical_digest(
@@ -216,7 +301,7 @@ class ReaderFeaturePipeline:
             key_spec = self.cache_svc.build_key_spec(
                 reader_id=reader_id,
                 book_id=book_id,
-                active_view=active,
+                active_view=pack_view,
                 encoder_summary=fit_summary,
                 policy_digest=self.policy_digest,
                 upstream_digest=upstream_digest,
@@ -252,13 +337,13 @@ class ReaderFeaturePipeline:
                 self.cache_svc.store(key_spec, {"raw_features": raw_migrated_source})
 
             migrated = self.catalog_svc.migrate_payload(
-                raw_migrated_source, target_view_id=active.active_view_id
+                raw_migrated_source, target_view_id=pack_view.active_view_id
             )
             pkg = self.ledger_svc.build_package(
                 batch_id=resolved_batch_id,
                 reader_id=reader_id,
                 book_id=book_id,
-                active_view=active,
+                active_view=pack_view,
                 encoder_digest=fit_summary.encoder_digest,
                 cache_disposition=lookup.disposition,
                 fallback_decision=fallback_decision,
@@ -271,7 +356,7 @@ class ReaderFeaturePipeline:
         ledger_summary = self.ledger_svc.record_and_export(
             batch_id=resolved_batch_id,
             packages=packages,
-            active_view=active,
+            active_view=pack_view,
             encoder_digest=fit_summary.encoder_digest,
             report_path=report_path,
         )
@@ -280,7 +365,9 @@ class ReaderFeaturePipeline:
             "batch_id": resolved_batch_id,
             "dag_order": dag_order,
             "journal_mode": self.db.journal_mode(),
-            "active_view": active.to_dict(),
+            "active_view": pack_view.to_dict(),
+            "view_binding": view_binding,
+            "cache_entries_by_view": self.cache_svc.count_entries_by_view(),
             "oof_summary": fit_summary.to_dict(),
             "calibration_summary": cal_summary.to_dict(),
             "batch_invariance": invariance_check,
@@ -346,36 +433,58 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _emit_cli_error(exc: Exception, code: str, details: dict[str, Any] | None = None) -> None:
+    payload: dict[str, Any] = {"error": str(exc), "code": code}
+    if details:
+        payload.update(details)
+    print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "demo":
-        result = _run_sample_scenario(
-            DEFAULT_NORMAL_DATA_PATH, DEFAULT_CATALOG_PATH, args.db, args.report
+    try:
+        if args.command == "demo":
+            result = _run_sample_scenario(
+                DEFAULT_NORMAL_DATA_PATH, DEFAULT_CATALOG_PATH, args.db, args.report
+            )
+        elif args.command == "degraded":
+            result = _run_sample_scenario(
+                DEFAULT_DEGRADED_DATA_PATH, DEFAULT_CATALOG_PATH, args.db, args.report
+            )
+        elif args.command == "pack-features":
+            pipeline = ReaderFeaturePipeline(db_path=args.db)
+            pipeline.bootstrap_catalog(_load_json(args.catalog), default_view_id=args.view)
+            result = pipeline.pack_features(
+                _load_json(args.input),
+                batch_id=args.batch_id,
+                target_view_id=args.view,
+                report_path=args.report,
+            )
+        elif args.command == "migrate-view":
+            pipeline = ReaderFeaturePipeline(db_path=args.db)
+            pipeline.bootstrap_catalog(_load_json(args.catalog))
+            result = pipeline.migrate_active_view(
+                target_view_id=args.to_view,
+                expected_revision=args.expected_revision,
+            )
+        else:
+            parser.error(f"Unsupported command: {args.command}")
+            return 2
+    except ViewEffectiveWindowError as exc:
+        _emit_cli_error(exc, exc.code, {"window": exc.to_dict()})
+        return 2
+    except StaleRevisionError as exc:
+        _emit_cli_error(
+            exc,
+            "STALE_REVISION",
+            {
+                "target_id": exc.target_id,
+                "expected_revision": exc.expected_revision,
+                "current_revision": exc.current_revision,
+            },
         )
-    elif args.command == "degraded":
-        result = _run_sample_scenario(
-            DEFAULT_DEGRADED_DATA_PATH, DEFAULT_CATALOG_PATH, args.db, args.report
-        )
-    elif args.command == "pack-features":
-        pipeline = ReaderFeaturePipeline(db_path=args.db)
-        pipeline.bootstrap_catalog(_load_json(args.catalog), default_view_id=args.view)
-        result = pipeline.pack_features(
-            _load_json(args.input),
-            batch_id=args.batch_id,
-            target_view_id=args.view,
-            report_path=args.report,
-        )
-    elif args.command == "migrate-view":
-        pipeline = ReaderFeaturePipeline(db_path=args.db)
-        pipeline.bootstrap_catalog(_load_json(args.catalog))
-        result = pipeline.migrate_active_view(
-            target_view_id=args.to_view,
-            expected_revision=args.expected_revision,
-        )
-    else:
-        parser.error(f"Unsupported command: {args.command}")
         return 2
 
     print(json.dumps(result, ensure_ascii=False, indent=2))

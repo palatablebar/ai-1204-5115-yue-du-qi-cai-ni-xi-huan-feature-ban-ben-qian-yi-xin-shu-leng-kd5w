@@ -75,3 +75,20 @@ class FeatureDigestCacheService:
             active_schema_digest=active_view.schema_digest,
             active_encoder_digest=effective_enc,
         )
+
+    def reconcile_request_view(
+        self,
+        request_view: ActiveViewState,
+        encoder_digest: str = "",
+    ) -> EvictionReport:
+        """Reconcile cache for a request-scoped view without touching other views' entries."""
+        effective_enc = encoder_digest or request_view.encoder_digest
+        return self._engine.evict_for_view_scope(
+            view_id=request_view.active_view_id,
+            schema_digest=request_view.schema_digest,
+            encoder_digest=effective_enc,
+        )
+
+    def count_entries_by_view(self) -> dict[str, int]:
+        """Return persisted cache entry counts grouped by view_id."""
+        return self._engine.count_entries_by_view()
