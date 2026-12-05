@@ -1,0 +1,117 @@
+{
+  "reference_ts": "2026-04-20T12:00:00Z",
+  "views": [
+    {
+      "view_id": "fv_reader_rank_v1",
+      "schema_version": 1,
+      "effective_from": "2026-01-01T00:00:00Z",
+      "effective_to": "2026-04-01T00:00:00Z",
+      "feature_names": [
+        "short_decay_minutes",
+        "long_decay_minutes",
+        "completion_rate",
+        "short_to_long_ratio",
+        "genre_oof_ctr",
+        "author_oof_ctr",
+        "norm_chapter_velocity",
+        "norm_session_minutes",
+        "cold_prior_score",
+        "freshness_weight"
+      ],
+      "field_renames": {},
+      "required_types": {
+        "short_decay_minutes": "float",
+        "long_decay_minutes": "float",
+        "completion_rate": "float",
+        "genre_oof_ctr": "float",
+        "author_oof_ctr": "float"
+      },
+      "default_fills": {
+        "cold_prior_score": 0.18,
+        "freshness_weight": 1.0
+      }
+    },
+    {
+      "view_id": "fv_reader_rank_v2",
+      "schema_version": 2,
+      "effective_from": "2026-04-01T00:00:00Z",
+      "effective_to": "2026-07-01T00:00:00Z",
+      "feature_names": [
+        "short_decay_minutes",
+        "long_decay_minutes",
+        "completion_rate",
+        "short_to_long_ratio",
+        "genre_oof_ctr",
+        "author_oof_ctr",
+        "genre_sub_oof_ctr",
+        "norm_chapter_velocity",
+        "norm_session_minutes",
+        "cold_prior_score",
+        "calibrated_finish_prob",
+        "freshness_weight"
+      ],
+      "field_renames": {
+        "short_minutes_7d": "short_decay_minutes",
+        "long_minutes_90d": "long_decay_minutes"
+      },
+      "required_types": {
+        "short_decay_minutes": "float",
+        "long_decay_minutes": "float",
+        "completion_rate": "float",
+        "genre_oof_ctr": "float",
+        "author_oof_ctr": "float",
+        "calibrated_finish_prob": "float"
+      },
+      "default_fills": {
+        "genre_sub_oof_ctr": 0.18,
+        "cold_prior_score": 0.18,
+        "calibrated_finish_prob": 0.18,
+        "freshness_weight": 1.0
+      }
+    },
+    {
+      "view_id": "fv_reader_rank_v3",
+      "schema_version": 3,
+      "effective_from": "2026-07-01T00:00:00Z",
+      "effective_to": "2026-12-31T00:00:00Z",
+      "feature_names": [
+        "short_decay_minutes",
+        "long_decay_minutes",
+        "completion_rate",
+        "short_to_long_ratio",
+        "genre_oof_ctr",
+        "author_oof_ctr",
+        "genre_sub_oof_ctr",
+        "norm_chapter_velocity",
+        "norm_session_minutes",
+        "cold_prior_score",
+        "calibrated_finish_prob",
+        "ood_energy_score",
+        "freshness_weight",
+        "shard_degraded_flag"
+      ],
+      "field_renames": {
+        "short_minutes_7d": "short_decay_minutes",
+        "long_minutes_90d": "long_decay_minutes",
+        "prior_prob": "calibrated_finish_prob"
+      },
+      "required_types": {
+        "short_decay_minutes": "float",
+        "long_decay_minutes": "float",
+        "completion_rate": "float",
+        "genre_oof_ctr": "float",
+        "author_oof_ctr": "float",
+        "calibrated_finish_prob": "float",
+        "ood_energy_score": "float"
+      },
+      "default_fills": {
+        "genre_sub_oof_ctr": 0.18,
+        "cold_prior_score": 0.18,
+        "calibrated_finish_prob": 0.18,
+        "ood_energy_score": 0.0,
+        "freshness_weight": 1.0,
+        "shard_degraded_flag": 0.0
+      }
+    }
+  ]
+}

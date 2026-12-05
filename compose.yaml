@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18315:8000"
+    environment:
+      BOOK_REC_HOST: "0.0.0.0"
+      BOOK_REC_PORT: "8000"
+      BOOK_REC_DB_PATH: "/var/lib/book_rec_features/state.db"
+      BOOK_REC_POLICY_PATH: "/app/configs/reader_feature_policy.json"
+    restart: unless-stopped

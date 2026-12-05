@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "book_rec_features"
+
+[project]
+name = "book-rec-features"
+version = "1.0.0"
+description = "Reader recommendation feature-view schema migration, OOF target encoding, cold-title fallback, and provenance ledger (Python 3.11 stdlib-only)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+book-rec-features = "book_rec_features.cli:main"
+book-rec-server = "book_rec_features.server:main"

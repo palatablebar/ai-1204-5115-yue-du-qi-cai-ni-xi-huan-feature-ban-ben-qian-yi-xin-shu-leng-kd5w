@@ -1,0 +1,52 @@
+{
+  "policy_version": "2026.04.1",
+  "active_view_default": "fv_reader_rank_v2",
+  "slice_assembly": {
+    "short_window_days": 7,
+    "long_window_days": 90,
+    "half_life_short_hours": 36.0,
+    "half_life_long_hours": 360.0,
+    "max_sequence_len": 32,
+    "completion_positive_threshold": 0.35,
+    "min_valid_duration_sec": 10.0,
+    "max_valid_duration_sec": 28800.0
+  },
+  "oof_encoder": {
+    "n_folds": 5,
+    "smoothing_prior_weight": 12.0,
+    "welford_eps": 1e-8,
+    "min_category_support": 2,
+    "default_global_ctr": 0.18,
+    "random_seed": 20260417
+  },
+  "cold_fallback": {
+    "new_book_age_days": 14,
+    "min_book_exposures": 25,
+    "min_author_exposures": 10,
+    "empirical_bayes_strength": 15.0,
+    "calibration_initial_temperature": 1.35,
+    "calibration_bins": 8,
+    "ood_max_duration_sec": 21600.0,
+    "ood_max_pages_per_min": 18.0,
+    "ood_energy_threshold": 4.2,
+    "ood_confidence_cap": 0.32
+  },
+  "stale_fence": {
+    "short_shard_max_lag_sec": 1800,
+    "long_shard_max_lag_sec": 86400,
+    "max_future_skew_sec": 120,
+    "degraded_short_weight": 0.25,
+    "degraded_long_weight": 0.55
+  },
+  "digest_cache": {
+    "max_memory_entries": 2048,
+    "ttl_seconds": 3600,
+    "evict_on_version_change": true
+  },
+  "ledger_audit": {
+    "expected_feature_dim_v1": 10,
+    "expected_feature_dim_v2": 12,
+    "expected_feature_dim_v3": 14,
+    "conservation_atol": 1e-9
+  }
+}
